@@ -1,0 +1,122 @@
+# smart_home_mqtt.py
+# Usage examples:
+#   Controller (dashboard logic): python smart_home_mqtt.py role=controller
+#   Device (e.g., lights):        python smart_home_mqtt.py role=device device=lights
+# Requirements:
+#   pip install paho-mqtt
+import sys
+import time
+import threading
+from paho.mqtt import client as mqtt
+
+BROKER = "localhost"     # change if using a remote broker
+PORT = 1883
+TOPIC_CMD = "home/+/set"     # e.g., home/lights/set
+TOPIC_STATE = "home/+/state" # e.g., home/lights/state
+
+def parse_args():
+    kv = {}
+    for arg in sys.argv[1:]:
+        if "=" in arg:
+            k, v = arg.split("=", 1)
+            kv[k] = v
+    return kv
+
+# ---------------- Controller ----------------
+def controller():
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="controller")
+    states = {}  # device -> state
+
+    def on_connect(c, userdata, flags, reason_code, properties=None):
+        print("Controller connected:", reason_code)
+        c.subscribe(TOPIC_STATE)
+
+    def on_message(c, userdata, msg):
+        # topic: home/<device>/state  payload: ON/OFF/LOCKED/UNLOCKED
+        parts = msg.topic.split("/")
+        device = parts[1] if len(parts) > 1 else "unknown"
+        state = msg.payload.decode()
+        states[device] = state
+        print(f"[STATE] {device}: {state}")
+
+    client.on_connect = on_connect
+    client.on_message = on_message
+    client.connect(BROKER, PORT, 60)
+
+    def input_loop():
+        print("Commands:")
+        print("  toggle <device>    (lights/fan/door_lock)")
+        print("  state              (show known states)")
+        print("  quit")
+        while True:
+            try:
+                cmd = input("> ").strip().split()
+            except EOFError:
+                break
+            if not cmd: 
+                continue
+            if cmd[0] == "toggle" and len(cmd) == 2:
+                dev = cmd[1]
+                topic = f"home/{dev}/set"
+                client.publish(topic, "TOGGLE")
+            elif cmd[0] == "state":
+                print(states or "(no states yet)")
+            elif cmd[0] in ("quit", "exit"):
+                client.disconnect()
+                break
+            else:
+                print("Unknown command.")
+
+    t = threading.Thread(target=input_loop, daemon=True)
+    t.start()
+    client.loop_forever()
+
+# ---------------- Device ----------------
+def device(dev_name):
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"device-{dev_name}")
+    state = "ON" if dev_name in ("lights", "fan") else "LOCKED" if dev_name == "door_lock" else "OFF"
+
+    def publish_state():
+        client.publish(f"home/{dev_name}/state", state, retain=True)
+        print(f"Published {dev_name} state: {state}")
+
+    def on_connect(c, userdata, flags, reason_code, properties=None):
+        print(f"{dev_name} connected:", reason_code)
+        c.subscribe(f"home/{dev_name}/set")
+        publish_state()
+
+    def on_message(c, userdata, msg):
+        nonlocal state
+        payload = msg.payload.decode().upper()
+        if payload == "TOGGLE":
+            if dev_name == "door_lock":
+                state = "UNLOCKED" if state == "LOCKED" else "LOCKED"
+            else:
+                state = "OFF" if state == "ON" else "ON"
+            publish_state()
+
+    client.on_connect = on_connect
+    client.on_message = on_message
+
+    client.connect(BROKER, PORT, 60)
+    client.loop_start()
+
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        client.loop_stop()
+        client.disconnect()
+
+if __name__ == "__main__":
+    args = parse_args()
+    role = args.get("role", "controller")
+    if role == "controller":
+        controller()
+    elif role == "device":
+        dev = args.get("device", "lights")
+        device(dev)
+    else:
+        print("role must be controller or device")
